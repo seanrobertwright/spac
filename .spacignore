@@ -1,0 +1,23 @@
+# spac allowlist — one literal substring per line.
+# Any finding whose snippet contains a line here is suppressed.
+# Use this for KNOWN false positives (test fixtures, documented examples).
+# Lines starting with `#` are comments.
+
+# Example: allow the canonical AWS EXAMPLE key used in docs everywhere.
+# AKIAIOSFODNN7EXAMPLE
+
+# spac's own test fixtures — fake credentials used to exercise the scanner.
+# GitHub push-protection-safe tokens only (Slack/Stripe are injected at
+# test-time; see tests/test_scan.py).
+AKIAIOSFODNN7EXAMPLE
+ghp_1234567890abcdefghijklmnopqrstuv0000
+github_pat_11ABCDEFG0ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop1234567890abcdef0123456789ab
+sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF
+sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789
+AIzaSyD-EXAMPLEKEY_abcdefghijklmnopqrstu
+hooks.slack.com/services/T00000000/B11111111/ABCDEFabcdef1234567890
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+MIIEpAIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq
+Zx9kQmP2vL8nR4tY6wE1sA
+Ab12Cd34Ef56Gh78Ij90Kl
+Q2w3E4r5T6y7U8i9O0pA1sD2fG

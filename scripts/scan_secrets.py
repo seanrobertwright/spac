@@ -12,12 +12,13 @@ Exit codes:
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
-from typing import Iterable
 
 
 # ---------- Secret patterns ----------
@@ -26,10 +27,10 @@ HIGH_CONFIDENCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("AWS Access Key ID",       re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("AWS Secret Access Key",   re.compile(r"(?i)aws(.{0,20})?(secret|access)?(.{0,20})?['\"][0-9a-zA-Z/+]{40}['\"]")),
     ("GitHub Token",            re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
-    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{82}\b")),
+    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{70,100}\b")),
     ("OpenAI API Key",          re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b")),
     ("Anthropic API Key",       re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b")),
-    ("Google API Key",          re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("Google API Key",          re.compile(r"\bAIza[0-9A-Za-z_\-]{35,40}\b")),
     ("Slack Token",             re.compile(r"\bxox[abpr]-[0-9]{10,}-[0-9]{10,}-[A-Za-z0-9]{20,}\b")),
     ("Slack Webhook",           re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
     ("Stripe Secret Key",       re.compile(r"\bsk_live_[0-9a-zA-Z]{24,}\b")),
@@ -37,7 +38,6 @@ HIGH_CONFIDENCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("JWT",                     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
 ]
 
-# Keyword-based patterns: KEY=VALUE where VALUE looks secret-ish.
 KEYWORD_RE = re.compile(
     r"(?i)"
     r"\b(?P<key>api[_-]?key|auth[_-]?token|auth|access[_-]?token|secret|"
@@ -47,30 +47,110 @@ KEYWORD_RE = re.compile(
     r"['\"]?(?P<val>[A-Za-z0-9_\-./+=]{12,})['\"]?"
 )
 
-# Values considered placeholders — ignore.
 PLACEHOLDER_RE = re.compile(
     r"(?i)^(your[_-]?|my[_-]?|example|placeholder|dummy|fake|test|xxx+|<.*>|\$\{.*\}|changeme|none|null|true|false|undefined)"
 )
 
+# ---------- Secrets-file detector (#10) ----------
 
-def scan_text(text: str) -> list[tuple[str, str]]:
-    """Return list of (rule_name, matched_snippet)."""
+# Filenames/globs that should essentially never be committed.
+SECRET_FILE_GLOBS: list[tuple[str, str]] = [
+    ("dotenv file",           ".env"),
+    ("dotenv variant",        ".env.*"),
+    ("private key (PEM)",     "*.pem"),
+    ("private key (generic)", "*.key"),
+    ("PKCS#12 archive",       "*.pfx"),
+    ("PKCS#12 archive",       "*.p12"),
+    ("PuTTY private key",     "*.ppk"),
+    ("KeePass database",      "*.kdbx"),
+    ("OpenSSH private key",   "id_rsa"),
+    ("OpenSSH private key",   "id_dsa"),
+    ("OpenSSH private key",   "id_ecdsa"),
+    ("OpenSSH private key",   "id_ed25519"),
+    ("GCP service account",   "service-account*.json"),
+    ("GCP service account",   "serviceAccount*.json"),
+    ("Generic credentials",   "credentials.json"),
+    ("Generic secrets file",  "secrets.json"),
+    ("Generic secrets file",  "secrets.yaml"),
+    ("Generic secrets file",  "secrets.yml"),
+]
+
+# Whitelist suffixes that are obviously examples.
+SECRET_FILE_IGNORE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+
+
+def classify_secret_file(path: str) -> str | None:
+    name = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    low = name.lower()
+    if any(low.endswith(sfx) for sfx in SECRET_FILE_IGNORE_SUFFIXES):
+        return None
+    # Also allow e.g. ".env.example"
+    for sfx in SECRET_FILE_IGNORE_SUFFIXES:
+        if sfx.lstrip(".") in low.split("."):
+            return None
+    for label, glob in SECRET_FILE_GLOBS:
+        if fnmatch.fnmatchcase(name, glob):
+            return label
+    return None
+
+
+# ---------- Allowlist (#1) ----------
+
+def load_allowlist(cwd: str | None) -> list[str]:
+    """Read `.spacignore` from repo root or cwd. Each non-comment line is a
+    literal substring; any finding snippet containing it is suppressed."""
+    candidates = []
+    if cwd:
+        candidates.append(os.path.join(cwd, ".spacignore"))
+    top = run_git(["rev-parse", "--show-toplevel"], cwd=cwd).strip()
+    if top:
+        candidates.append(os.path.join(top, ".spacignore"))
+    rules: list[str] = []
+    seen_files: set[str] = set()
+    for path in candidates:
+        if not path or path in seen_files:
+            continue
+        seen_files.add(path)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    rules.append(line)
+        except OSError:
+            continue
+    return rules
+
+
+def is_allowlisted(snippet: str, rules: list[str]) -> bool:
+    return any(r in snippet for r in rules)
+
+
+# ---------- Scan ----------
+
+def scan_text(text: str, allowlist: list[str] | None = None) -> list[tuple[str, str]]:
+    allowlist = allowlist or []
     findings: list[tuple[str, str]] = []
 
     for name, pat in HIGH_CONFIDENCE_PATTERNS:
         for m in pat.finditer(text):
             snippet = m.group(0)
+            if is_allowlisted(snippet, allowlist):
+                continue
             findings.append((name, _truncate(snippet)))
 
     for m in KEYWORD_RE.finditer(text):
         val = m.group("val")
         if PLACEHOLDER_RE.match(val):
             continue
-        # Skip obviously low-entropy / repetitive values
         if len(set(val)) < 5:
             continue
+        full = m.group(0)
+        if is_allowlisted(full, allowlist) or is_allowlisted(val, allowlist):
+            continue
         key = m.group("key")
-        findings.append((f"Suspicious {key}= assignment", _truncate(m.group(0))))
+        findings.append((f"Suspicious {key}= assignment", _truncate(full)))
 
     return findings
 
@@ -100,17 +180,41 @@ def get_staged_diff(cwd: str | None) -> str:
     return run_git(["diff", "--cached", "--no-color", "--unified=0"], cwd=cwd)
 
 
+def get_staged_files(cwd: str | None) -> list[str]:
+    out = run_git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], cwd=cwd)
+    return [p for p in out.splitlines() if p.strip()]
+
+
+def get_worktree_diff(cwd: str | None) -> str:
+    """Diff of HEAD vs worktree — what `git commit -a` would actually record
+    (tracked files only; matches git commit -a semantics)."""
+    return run_git(["diff", "HEAD", "--no-color", "--unified=0"], cwd=cwd)
+
+
+def get_worktree_files(cwd: str | None) -> list[str]:
+    out = run_git(["diff", "HEAD", "--name-only", "--diff-filter=ACMR"], cwd=cwd)
+    return [p for p in out.splitlines() if p.strip()]
+
+
 def get_push_diff(cwd: str | None, remote: str, branch: str | None) -> str:
-    # Figure out what would be pushed: local..remote
     if not branch:
         branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).strip() or "HEAD"
     ref = f"{remote}/{branch}"
-    # Check remote ref exists
     exists = run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd).strip()
     if exists:
         return run_git(["log", f"{ref}..HEAD", "-p", "--no-color"], cwd=cwd)
-    # New branch — scan all commits on branch
     return run_git(["log", "HEAD", "-p", "--no-color", "--max-count=50"], cwd=cwd)
+
+
+def get_push_files(cwd: str | None, remote: str, branch: str | None) -> list[str]:
+    if not branch:
+        branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).strip() or "HEAD"
+    ref = f"{remote}/{branch}"
+    exists = run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd).strip()
+    rng = f"{ref}..HEAD" if exists else "HEAD"
+    extra = [] if exists else ["--max-count=50"]
+    out = run_git(["log", rng, "--name-only", "--pretty=format:", "--no-color", *extra], cwd=cwd)
+    return sorted({p for p in out.splitlines() if p.strip()})
 
 
 # ---------- Command classification ----------
@@ -127,16 +231,136 @@ def classify(cmd: str) -> str | None:
     return None
 
 
+def commit_is_all(cmd: str) -> bool:
+    """Detect `git commit -a` / `-am` / `--all` — these bypass the index,
+    so we need to scan the worktree diff rather than the staged diff."""
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    # Find the `commit` subcommand and look at flags after it.
+    for i, t in enumerate(tokens):
+        if t == "commit":
+            for u in tokens[i + 1 :]:
+                if u == "--":
+                    break
+                if u == "--all":
+                    return True
+                # Short-flag cluster like -a, -am, -sam, -avm, etc.
+                if u.startswith("-") and not u.startswith("--") and "a" in u[1:]:
+                    return True
+            return False
+    return False
+
+
 def parse_push_target(cmd: str) -> tuple[str, str | None]:
-    """Extract (remote, branch) from a `git push` command. Defaults to origin/current."""
-    # Strip everything up through `push`
     m = re.search(r"git\s+(?:-[^\s]+\s+)*push\b(.*)", cmd)
     tail = m.group(1).strip() if m else ""
-    # Drop flags
     tokens = [t for t in tail.split() if not t.startswith("-")]
     remote = tokens[0] if len(tokens) >= 1 else "origin"
     branch = tokens[1] if len(tokens) >= 2 else None
     return remote, branch
+
+
+# ---------- Commit-message extraction (#3) ----------
+
+def extract_commit_message(cmd: str, cwd: str | None) -> str:
+    """Pull text from -m/-m= and -F <file> so it gets scanned too."""
+    parts: list[str] = []
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("-m", "--message"):
+            if i + 1 < len(tokens):
+                parts.append(tokens[i + 1])
+                i += 2
+                continue
+        elif t.startswith("--message="):
+            parts.append(t.split("=", 1)[1])
+        elif t.startswith("-m") and len(t) > 2:
+            parts.append(t[2:])
+        elif t in ("-F", "--file"):
+            if i + 1 < len(tokens):
+                fpath = tokens[i + 1]
+                parts.append(_read_message_file(fpath, cwd))
+                i += 2
+                continue
+        elif t.startswith("--file="):
+            parts.append(_read_message_file(t.split("=", 1)[1], cwd))
+        i += 1
+    return "\n".join(p for p in parts if p)
+
+
+def _read_message_file(path: str, cwd: str | None) -> str:
+    if not os.path.isabs(path) and cwd:
+        path = os.path.join(cwd, path)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+# ---------- Write/Edit handler (#15) ----------
+
+def handle_file_tool(tool: str, tool_input: dict, cwd: str | None) -> int:
+    path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+    if tool == "Write":
+        content = tool_input.get("content") or ""
+    elif tool == "Edit":
+        content = tool_input.get("new_string") or ""
+    else:  # NotebookEdit
+        content = tool_input.get("new_source") or ""
+
+    # Self-exemption: editing the allowlist file itself would be blocked by its
+    # own contents. The file is meant to hold secret-shaped strings.
+    base = os.path.basename(path)
+    if base in (".spacignore",):
+        return 0
+
+    allowlist = load_allowlist(cwd)
+
+    file_hits: list[tuple[str, str]] = []
+    if path:
+        label = classify_secret_file(path)
+        if label and not is_allowlisted(path, allowlist):
+            file_hits.append((label, path))
+
+    findings = scan_text(content, allowlist) if content else []
+
+    if not file_hits and not findings:
+        return 0
+
+    lines = [
+        f"spac: BLOCKED `{tool}` to {path or '<unknown>'} — potential secrets detected.",
+        "",
+    ]
+    if file_hits:
+        lines.append("Secret-file target:")
+        for label, p in file_hits:
+            lines.append(f"  - {label}: {p}")
+        lines.append("")
+    if findings:
+        lines.append("Content findings:")
+        for name, snippet in findings[:25]:
+            lines.append(f"  - {name}: {snippet}")
+        if len(findings) > 25:
+            lines.append(f"  …and {len(findings) - 25} more.")
+        lines.append("")
+    lines += [
+        "ACTION REQUIRED: Ask the user to confirm whether these are real secrets.",
+        "  - If FALSE POSITIVE or intentional: set ALLOW_SECRET_COMMIT=1 for the session.",
+        "  - Or add a stable substring (or path) to .spacignore.",
+        "  - If REAL: do not write the secret; use env vars or a secret manager.",
+        "DO NOT bypass without explicit user yes/no confirmation.",
+    ]
+    print("\n".join(lines), file=sys.stderr)
+    return 2
 
 
 # ---------- Main ----------
@@ -145,41 +369,64 @@ def main() -> int:
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        return 0  # fail-open on malformed input
+        return 0
 
     tool = payload.get("tool_name") or payload.get("tool") or ""
+    tool_input = payload.get("tool_input") or {}
+    cwd = payload.get("cwd") or tool_input.get("cwd") or None
+
+    if tool in ("Write", "Edit", "NotebookEdit"):
+        if os.environ.get("ALLOW_SECRET_COMMIT") == "1":
+            return 0
+        return handle_file_tool(tool, tool_input, cwd)
+
     if tool != "Bash":
         return 0
 
-    tool_input = payload.get("tool_input") or {}
     cmd = tool_input.get("command") or ""
-    cwd = payload.get("cwd") or tool_input.get("cwd") or None
 
     kind = classify(cmd)
     if kind is None:
         return 0
 
-    # Bypass
     if os.environ.get("ALLOW_SECRET_COMMIT") == "1":
         print("spac: ALLOW_SECRET_COMMIT=1 set — skipping secret scan.", file=sys.stderr)
         return 0
 
+    allowlist = load_allowlist(cwd)
+
+    # Collect scannable content + file list.
     if kind == "commit":
-        content = get_staged_diff(cwd)
-        scope = "staged changes"
+        if commit_is_all(cmd):
+            content = get_worktree_diff(cwd)
+            files = get_worktree_files(cwd)
+            scope_base = "tracked-file changes (git commit -a)"
+        else:
+            content = get_staged_diff(cwd)
+            files = get_staged_files(cwd)
+            scope_base = "staged changes"
+        msg = extract_commit_message(cmd, cwd)
+        if msg:
+            content += "\n---COMMIT-MESSAGE---\n" + msg
+        scope = f"{scope_base} + commit message"
     else:
         remote, branch = parse_push_target(cmd)
         content = get_push_diff(cwd, remote, branch)
+        files = get_push_files(cwd, remote, branch)
         scope = f"commits to be pushed to {remote}" + (f"/{branch}" if branch else "")
 
-    if not content.strip():
-        return 0  # nothing to scan
+    # Secrets-file presence check (#10) — independent of content scan.
+    file_hits: list[tuple[str, str]] = []
+    for p in files:
+        label = classify_secret_file(p)
+        if label and not is_allowlisted(p, allowlist):
+            file_hits.append((label, p))
 
-    findings = scan_text(content)
-    if not findings:
+    findings = scan_text(content, allowlist) if content.strip() else []
+
+    if not findings and not file_hits:
         return 0
 
-    # Dedupe
     seen = set()
     uniq: list[tuple[str, str]] = []
     for f in findings:
@@ -190,17 +437,29 @@ def main() -> int:
     lines = [
         f"spac: BLOCKED `git {kind}` — potential secrets detected in {scope}.",
         "",
-        "Findings:",
     ]
-    for name, snippet in uniq[:25]:
-        lines.append(f"  - {name}: {snippet}")
-    if len(uniq) > 25:
-        lines.append(f"  …and {len(uniq) - 25} more.")
+
+    if file_hits:
+        lines.append("Secret files in change set:")
+        for label, path in file_hits[:25]:
+            lines.append(f"  - {label}: {path}")
+        if len(file_hits) > 25:
+            lines.append(f"  …and {len(file_hits) - 25} more.")
+        lines.append("")
+
+    if uniq:
+        lines.append("Content findings:")
+        for name, snippet in uniq[:25]:
+            lines.append(f"  - {name}: {snippet}")
+        if len(uniq) > 25:
+            lines.append(f"  …and {len(uniq) - 25} more.")
+        lines.append("")
+
     lines += [
-        "",
         "ACTION REQUIRED: Ask the user to confirm whether these are real secrets.",
-        "  - If FALSE POSITIVE or intentional: re-run the command with ALLOW_SECRET_COMMIT=1",
-        "    e.g.  ALLOW_SECRET_COMMIT=1 git " + kind + " ...",
+        "  - If FALSE POSITIVE or intentional: re-run with ALLOW_SECRET_COMMIT=1",
+        f"    e.g.  ALLOW_SECRET_COMMIT=1 git {kind} ...",
+        "  - Or add a stable substring to .spacignore (one per line).",
         "  - If REAL: remove the secret, rotate it, and amend/reset before retrying.",
         "DO NOT bypass without explicit user yes/no confirmation.",
     ]
