@@ -1,0 +1,9 @@
+{
+  "name": "spac",
+  "version": "0.1.0",
+  "description": "Secret Protection Against Commits — PreToolUse hook that blocks git commits and pushes containing API keys, tokens, credentials, or other secrets.",
+  "author": {
+    "name": "seanrobertwright",
+    "email": "seanrobertwright@gmail.com"
+  }
+}
