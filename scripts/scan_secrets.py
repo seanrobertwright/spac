@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
@@ -36,6 +37,29 @@ HIGH_CONFIDENCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Stripe Secret Key",       re.compile(r"\bsk_live_[0-9a-zA-Z]{24,}\b")),
     ("Private Key Block",       re.compile(r"-----BEGIN (?:RSA|OPENSSH|DSA|EC|PGP|ENCRYPTED)? ?PRIVATE KEY-----")),
     ("JWT",                     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
+
+    # --- Additional providers (#9) ---
+    ("Azure Storage Account Key",  re.compile(r"AccountKey=[A-Za-z0-9+/=]{80,100}")),
+    ("Azure AD Client Secret",     re.compile(r"(?i)azure[_-]?(?:ad[_-]?)?client[_-]?secret\s*[:=]\s*['\"]?[A-Za-z0-9~._\-]{34,}['\"]?")),
+    ("GCP Service Account Key",    re.compile(r'"type"\s*:\s*"service_account"')),
+    ("GCP OAuth Token",            re.compile(r"\bya29\.[A-Za-z0-9_\-]{20,}\b")),
+    ("Twilio Account SID",         re.compile(r"\bAC[a-f0-9]{32}\b")),
+    ("Twilio Auth Token (SK)",     re.compile(r"\bSK[a-f0-9]{32}\b")),
+    ("SendGrid API Key",           re.compile(r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b")),
+    ("Mailgun API Key",            re.compile(r"\bkey-[a-f0-9]{32}\b")),
+    ("Mailchimp API Key",          re.compile(r"\b[0-9a-f]{32}-us[0-9]{1,2}\b")),
+    ("npm Token",                  re.compile(r"\bnpm_[A-Za-z0-9]{36,}\b")),
+    ("HuggingFace Token",          re.compile(r"\bhf_[A-Za-z0-9]{34,}\b")),
+    ("Vercel Token",               re.compile(r"(?i)vercel[_-]?token\s*[:=]\s*['\"]?[A-Za-z0-9]{24,}['\"]?")),
+    ("Cloudflare API Token",       re.compile(r"(?i)cloudflare[_-]?(?:api[_-]?)?token\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{40,}['\"]?")),
+    ("Cloudflare Global API Key",  re.compile(r"(?i)cloudflare[_-]?(?:global[_-]?)?api[_-]?key\s*[:=]\s*['\"]?[a-f0-9]{37}['\"]?")),
+    ("DigitalOcean PAT",           re.compile(r"\bdop_v1_[a-f0-9]{64}\b")),
+    ("DigitalOcean OAuth Token",   re.compile(r"\bdo(?:o|r|p)_v1_[a-f0-9]{64}\b")),
+    ("Stripe Restricted Key",      re.compile(r"\brk_live_[0-9a-zA-Z]{24,}\b")),
+    ("Square Access Token",        re.compile(r"\bsq0atp-[0-9A-Za-z_\-]{22}\b")),
+    ("Square OAuth Secret",        re.compile(r"\bsq0csp-[0-9A-Za-z_\-]{43}\b")),
+    ("PyPI Upload Token",          re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,}\b")),
+    ("Postman API Key",            re.compile(r"\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b")),
 ]
 
 KEYWORD_RE = re.compile(
@@ -50,6 +74,29 @@ KEYWORD_RE = re.compile(
 PLACEHOLDER_RE = re.compile(
     r"(?i)^(your[_-]?|my[_-]?|example|placeholder|dummy|fake|test|xxx+|<.*>|\$\{.*\}|changeme|none|null|true|false|undefined)"
 )
+
+
+# ---------- Entropy (#2) ----------
+
+def shannon_entropy(s: str) -> float:
+    """Bits per character. A uniformly random alphanumeric string is ~5.95,
+    English prose ~2.5-3.5, a hashed/encoded secret typically >=3.8."""
+    if not s:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    ent = 0.0
+    for c in counts.values():
+        p = c / n
+        ent -= p * math.log2(p)
+    return ent
+
+
+# Keyword-assignment values below this threshold are considered noise
+# (file paths, English snippets, placeholders, repeated patterns).
+KEYWORD_MIN_ENTROPY = 3.5
 
 # ---------- Secrets-file detector (#10) ----------
 
@@ -145,6 +192,10 @@ def scan_text(text: str, allowlist: list[str] | None = None) -> list[tuple[str, 
         if PLACEHOLDER_RE.match(val):
             continue
         if len(set(val)) < 5:
+            continue
+        # Entropy filter (#2): skip low-entropy values like file paths,
+        # English sentences, repeated patterns. Real secrets are ~random.
+        if shannon_entropy(val) < KEYWORD_MIN_ENTROPY:
             continue
         full = m.group(0)
         if is_allowlisted(full, allowlist) or is_allowlisted(val, allowlist):

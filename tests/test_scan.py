@@ -72,6 +72,62 @@ class ScanTextTests(unittest.TestCase):
         self.assertEqual(suppressed, [])
 
 
+class EntropyTests(unittest.TestCase):
+    def test_entropy_monotonic(self):
+        low = ss.shannon_entropy("aaaaaaaa")
+        med = ss.shannon_entropy("abababab")
+        high = ss.shannon_entropy("Zx9kQmP2vL8nR4tY6wE1sA")
+        self.assertLess(low, med)
+        self.assertLess(med, high)
+        self.assertGreater(high, 3.5)
+
+    def test_low_entropy_repeated_pattern_ignored(self):
+        # ~2.6 bits/char — below threshold.
+        findings = ss.scan_text("api_key=abcabcabcabcabcabc")
+        self.assertEqual(findings, [])
+
+    def test_low_entropy_english_ignored(self):
+        # Repetitive English-like text — low entropy.
+        findings = ss.scan_text("password=aaaaabbbbbcccccddddd")
+        self.assertEqual(findings, [])
+
+    def test_high_entropy_value_triggers(self):
+        findings = ss.scan_text("api_key=Zx9kQmP2vL8nR4tY6wE1sA")
+        self.assertTrue(findings)
+
+
+class ProviderPatternTests(unittest.TestCase):
+    def test_twilio_sid(self):
+        findings = ss.scan_text("SID=AC" + "a" * 32)
+        self.assertTrue(any("Twilio" in n for n, _ in findings))
+
+    def test_sendgrid(self):
+        findings = ss.scan_text("SG." + "A" * 22 + "." + "B" * 40)
+        self.assertTrue(any("SendGrid" in n for n, _ in findings))
+
+    def test_npm_token(self):
+        findings = ss.scan_text("npm_" + "A" * 36)
+        self.assertTrue(any("npm" in n for n, _ in findings))
+
+    def test_huggingface(self):
+        findings = ss.scan_text("hf_" + "x" * 34)
+        self.assertTrue(any("HuggingFace" in n for n, _ in findings))
+
+    def test_digitalocean_pat(self):
+        findings = ss.scan_text("dop_v1_" + "a" * 64)
+        self.assertTrue(any("DigitalOcean" in n for n, _ in findings))
+
+    def test_azure_storage_key(self):
+        findings = ss.scan_text("AccountKey=" + "A" * 88)
+        self.assertTrue(any("Azure Storage" in n for n, _ in findings))
+
+    def test_gcp_service_account_marker(self):
+        # Assemble at runtime to keep the literal marker out of source.
+        marker = '"type"' + ': ' + '"service' + '_account"'
+        findings = ss.scan_text("{" + marker + ', "project_id": "x"}')
+        self.assertTrue(any("GCP" in n for n, _ in findings))
+
+
 class ClassifyTests(unittest.TestCase):
     def test_commit_detected(self):
         self.assertEqual(ss.classify("git commit -m 'x'"), "commit")
