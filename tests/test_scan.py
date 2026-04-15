@@ -253,5 +253,68 @@ class FileToolHandlerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class PushForceTests(unittest.TestCase):
+    def test_plain_push_not_force(self):
+        self.assertFalse(ss.push_is_force("git push origin main"))
+
+    def test_dash_f(self):
+        self.assertTrue(ss.push_is_force("git push -f origin main"))
+
+    def test_long_force(self):
+        self.assertTrue(ss.push_is_force("git push --force origin main"))
+
+    def test_force_with_lease(self):
+        self.assertTrue(ss.push_is_force("git push --force-with-lease"))
+
+    def test_clustered_flags(self):
+        self.assertTrue(ss.push_is_force("git push -uf origin main"))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_disabled_rule_removed(self):
+        patterns, _ = ss.apply_config({"disabled_rules": ["GitHub Token"]})
+        names = [n for n, _ in patterns]
+        self.assertNotIn("GitHub Token", names)
+        self.assertIn("AWS Access Key ID", names)
+
+    def test_custom_pattern_added(self):
+        patterns, _ = ss.apply_config(
+            {"custom_patterns": [{"name": "Corp Token", "regex": r"CORP-[A-Z0-9]{20}"}]}
+        )
+        names = [n for n, _ in patterns]
+        self.assertIn("Corp Token", names)
+
+    def test_invalid_regex_skipped(self):
+        patterns, _ = ss.apply_config(
+            {"custom_patterns": [{"name": "Bad", "regex": r"([unclosed"}]}
+        )
+        names = [n for n, _ in patterns]
+        self.assertNotIn("Bad", names)
+
+    def test_min_entropy_override(self):
+        _, mn = ss.apply_config({"min_entropy": 4.2})
+        self.assertAlmostEqual(mn, 4.2)
+
+
+class SelfPathTests(unittest.TestCase):
+    def test_plugin_source_is_self(self):
+        self.assertTrue(ss.is_self_path(os.path.join(ss.PLUGIN_ROOT, "scripts", "x.py")))
+
+    def test_outside_path_not_self(self):
+        self.assertFalse(ss.is_self_path("/tmp/other/foo.py"))
+
+
+class FindingHashTests(unittest.TestCase):
+    def test_deterministic(self):
+        h1 = ss._finding_hash("AWS Access Key ID", "AKIA...")
+        h2 = ss._finding_hash("AWS Access Key ID", "AKIA...")
+        self.assertEqual(h1, h2)
+
+    def test_different_for_different_findings(self):
+        h1 = ss._finding_hash("AWS Access Key ID", "AKIA...")
+        h2 = ss._finding_hash("GitHub Token", "ghp_...")
+        self.assertNotEqual(h1, h2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,7 @@ Exit codes:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -98,6 +99,52 @@ def shannon_entropy(s: str) -> float:
 # (file paths, English snippets, placeholders, repeated patterns).
 KEYWORD_MIN_ENTROPY = 3.5
 
+
+# ---------- Self-exclusion (#14) ----------
+
+PLUGIN_ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
+)
+
+
+# ---------- Config (#11) ----------
+
+def load_config() -> dict:
+    """Read spac.config.json from CLAUDE_PLUGIN_ROOT. Supported keys:
+      min_entropy:      float (default 3.5)
+      disabled_rules:   list[str] — pattern names to skip
+      custom_patterns:  list[{name, regex}]
+    Unknown keys are ignored. Invalid file -> empty config."""
+    path = os.path.join(PLUGIN_ROOT, "spac.config.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def apply_config(cfg: dict) -> tuple[list[tuple[str, re.Pattern[str]]], float]:
+    disabled = set(cfg.get("disabled_rules") or [])
+    patterns = [p for p in HIGH_CONFIDENCE_PATTERNS if p[0] not in disabled]
+    for custom in cfg.get("custom_patterns") or []:
+        try:
+            patterns.append((custom["name"], re.compile(custom["regex"])))
+        except (KeyError, re.error):
+            continue
+    min_ent = float(cfg.get("min_entropy", KEYWORD_MIN_ENTROPY))
+    return patterns, min_ent
+
+
+def is_self_path(path: str) -> bool:
+    """True if `path` is under spac's own plugin directory. Normalized to
+    forward slashes so Windows paths compare cleanly."""
+    if not path:
+        return False
+    norm = os.path.normpath(path).replace("\\", "/")
+    root = os.path.normpath(PLUGIN_ROOT).replace("\\", "/")
+    return norm == root or norm.startswith(root + "/")
+
 # ---------- Secrets-file detector (#10) ----------
 
 # Filenames/globs that should essentially never be committed.
@@ -174,13 +221,66 @@ def is_allowlisted(snippet: str, rules: list[str]) -> bool:
     return any(r in snippet for r in rules)
 
 
+# ---------- Per-session bypass memory (#5) ----------
+
+def _spac_allow_path(cwd: str | None) -> str | None:
+    top = run_git(["rev-parse", "--show-toplevel"], cwd=cwd).strip()
+    if not top:
+        return None
+    git_dir = run_git(["rev-parse", "--git-dir"], cwd=cwd).strip()
+    if not git_dir:
+        return None
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.join(top, git_dir)
+    return os.path.join(git_dir, "spac-allow")
+
+
+def _finding_hash(name: str, snippet: str) -> str:
+    return hashlib.sha256(f"{name}|{snippet}".encode("utf-8")).hexdigest()[:16]
+
+
+def load_remembered_hashes(cwd: str | None) -> set[str]:
+    path = _spac_allow_path(cwd)
+    if not path or not os.path.exists(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+    except OSError:
+        return set()
+
+
+def remember_hashes(cwd: str | None, hashes: list[str]) -> None:
+    path = _spac_allow_path(cwd)
+    if not path or not hashes:
+        return
+    existing = load_remembered_hashes(cwd)
+    new = [h for h in hashes if h not in existing]
+    if not new:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            for h in new:
+                f.write(h + "\n")
+    except OSError:
+        pass
+
+
 # ---------- Scan ----------
 
-def scan_text(text: str, allowlist: list[str] | None = None) -> list[tuple[str, str]]:
+def scan_text(
+    text: str,
+    allowlist: list[str] | None = None,
+    patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    min_entropy: float = KEYWORD_MIN_ENTROPY,
+) -> list[tuple[str, str]]:
     allowlist = allowlist or []
+    if patterns is None:
+        patterns = HIGH_CONFIDENCE_PATTERNS
     findings: list[tuple[str, str]] = []
 
-    for name, pat in HIGH_CONFIDENCE_PATTERNS:
+    for name, pat in patterns:
         for m in pat.finditer(text):
             snippet = m.group(0)
             if is_allowlisted(snippet, allowlist):
@@ -195,7 +295,7 @@ def scan_text(text: str, allowlist: list[str] | None = None) -> list[tuple[str, 
             continue
         # Entropy filter (#2): skip low-entropy values like file paths,
         # English sentences, repeated patterns. Real secrets are ~random.
-        if shannon_entropy(val) < KEYWORD_MIN_ENTROPY:
+        if shannon_entropy(val) < min_entropy:
             continue
         full = m.group(0)
         if is_allowlisted(full, allowlist) or is_allowlisted(val, allowlist):
@@ -209,6 +309,41 @@ def scan_text(text: str, allowlist: list[str] | None = None) -> list[tuple[str, 
 def _truncate(s: str, n: int = 80) -> str:
     s = s.replace("\n", " ")
     return s if len(s) <= n else s[:n] + "…"
+
+
+# ---------- Block output (#8) ----------
+
+def emit_block(reason_summary: str, text_body: str) -> int:
+    """Emit a PreToolUse block via the structured decision protocol
+    (JSON on stdout) and also write a human-readable message to stderr
+    for backwards compatibility. Returns 2 so exit-code-only consumers
+    still see a block."""
+    decision = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason_summary,
+        }
+    }
+    try:
+        sys.stdout.write(json.dumps(decision))
+        sys.stdout.flush()
+    except Exception:
+        pass
+    print(text_body, file=sys.stderr)
+    return 2
+
+
+ROTATION_HINT = (
+    "If the secret is REAL, rotate it now:\n"
+    "  1. Revoke/rotate the credential in the issuing provider.\n"
+    "  2. Undo the local change:\n"
+    "       git reset --soft HEAD~1          # if already committed\n"
+    "       git restore --staged <file>      # if only staged\n"
+    "  3. Remove the secret from the file, re-stage, re-commit.\n"
+    "  4. If already pushed: force-push after rotation AND purge history"
+    " (git filter-repo / BFG) if the repo is public."
+)
 
 
 # ---------- Git helpers ----------
@@ -247,23 +382,33 @@ def get_worktree_files(cwd: str | None) -> list[str]:
     return [p for p in out.splitlines() if p.strip()]
 
 
-def get_push_diff(cwd: str | None, remote: str, branch: str | None) -> str:
+def _push_range(cwd: str | None, remote: str, branch: str | None, force: bool) -> tuple[str, bool]:
+    """Return (git-log range, is_unbounded). For force-pushes, use the
+    merge-base so rewritten commits are included; for normal pushes use
+    `<ref>..HEAD`. If the remote ref is absent, fall back to HEAD (bounded
+    to 50 for sanity)."""
     if not branch:
         branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).strip() or "HEAD"
     ref = f"{remote}/{branch}"
     exists = run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd).strip()
-    if exists:
-        return run_git(["log", f"{ref}..HEAD", "-p", "--no-color"], cwd=cwd)
-    return run_git(["log", "HEAD", "-p", "--no-color", "--max-count=50"], cwd=cwd)
+    if not exists:
+        return "HEAD", True
+    if force:
+        base = run_git(["merge-base", ref, "HEAD"], cwd=cwd).strip()
+        # If no merge-base (fully disjoint), scan everything on HEAD side.
+        return (f"{base}..HEAD" if base else "HEAD"), (not base)
+    return f"{ref}..HEAD", False
 
 
-def get_push_files(cwd: str | None, remote: str, branch: str | None) -> list[str]:
-    if not branch:
-        branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).strip() or "HEAD"
-    ref = f"{remote}/{branch}"
-    exists = run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd).strip()
-    rng = f"{ref}..HEAD" if exists else "HEAD"
-    extra = [] if exists else ["--max-count=50"]
+def get_push_diff(cwd: str | None, remote: str, branch: str | None, force: bool = False) -> str:
+    rng, unbounded = _push_range(cwd, remote, branch, force)
+    extra = ["--max-count=50"] if unbounded else []
+    return run_git(["log", rng, "-p", "--no-color", *extra], cwd=cwd)
+
+
+def get_push_files(cwd: str | None, remote: str, branch: str | None, force: bool = False) -> list[str]:
+    rng, unbounded = _push_range(cwd, remote, branch, force)
+    extra = ["--max-count=50"] if unbounded else []
     out = run_git(["log", rng, "--name-only", "--pretty=format:", "--no-color", *extra], cwd=cwd)
     return sorted({p for p in out.splitlines() if p.strip()})
 
@@ -311,6 +456,25 @@ def parse_push_target(cmd: str) -> tuple[str, str | None]:
     remote = tokens[0] if len(tokens) >= 1 else "origin"
     branch = tokens[1] if len(tokens) >= 2 else None
     return remote, branch
+
+
+def push_is_force(cmd: str) -> bool:
+    """Detect -f, --force, --force-with-lease, --force-if-includes on push."""
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    for i, t in enumerate(tokens):
+        if t == "push":
+            for u in tokens[i + 1 :]:
+                if u == "--":
+                    break
+                if u == "--force" or u.startswith("--force-"):
+                    return True
+                if u.startswith("-") and not u.startswith("--") and "f" in u[1:]:
+                    return True
+            return False
+    return False
 
 
 # ---------- Commit-message extraction (#3) ----------
@@ -374,7 +538,13 @@ def handle_file_tool(tool: str, tool_input: dict, cwd: str | None) -> int:
     if base in (".spacignore",):
         return 0
 
+    # Self-exclusion (#14): spac's own source + tests routinely contain
+    # secret-shaped regexes and fixtures. Skip content scan for these, but
+    # still check secret-file globs (we still don't want a .env in there).
+    skip_content = is_self_path(path)
+
     allowlist = load_allowlist(cwd)
+    patterns, min_ent = apply_config(load_config())
 
     file_hits: list[tuple[str, str]] = []
     if path:
@@ -382,7 +552,11 @@ def handle_file_tool(tool: str, tool_input: dict, cwd: str | None) -> int:
         if label and not is_allowlisted(path, allowlist):
             file_hits.append((label, path))
 
-    findings = scan_text(content, allowlist) if content else []
+    findings = (
+        scan_text(content, allowlist, patterns=patterns, min_entropy=min_ent)
+        if content and not skip_content
+        else []
+    )
 
     if not file_hits and not findings:
         return 0
@@ -410,8 +584,11 @@ def handle_file_tool(tool: str, tool_input: dict, cwd: str | None) -> int:
         "  - If REAL: do not write the secret; use env vars or a secret manager.",
         "DO NOT bypass without explicit user yes/no confirmation.",
     ]
-    print("\n".join(lines), file=sys.stderr)
-    return 2
+    return emit_block(
+        f"spac: blocked `{tool}` — {len(findings)} content finding(s), "
+        f"{len(file_hits)} secret-file target(s).",
+        "\n".join(lines),
+    )
 
 
 # ---------- Main ----------
@@ -440,11 +617,12 @@ def main() -> int:
     if kind is None:
         return 0
 
-    if os.environ.get("ALLOW_SECRET_COMMIT") == "1":
-        print("spac: ALLOW_SECRET_COMMIT=1 set — skipping secret scan.", file=sys.stderr)
-        return 0
+    bypass = os.environ.get("ALLOW_SECRET_COMMIT") == "1"
+    remember = os.environ.get("SPAC_REMEMBER") == "1"
+    quiet = os.environ.get("SPAC_LOG", "").lower() == "quiet"
 
     allowlist = load_allowlist(cwd)
+    patterns, min_ent = apply_config(load_config())
 
     # Collect scannable content + file list.
     if kind == "commit":
@@ -462,9 +640,14 @@ def main() -> int:
         scope = f"{scope_base} + commit message"
     else:
         remote, branch = parse_push_target(cmd)
-        content = get_push_diff(cwd, remote, branch)
-        files = get_push_files(cwd, remote, branch)
-        scope = f"commits to be pushed to {remote}" + (f"/{branch}" if branch else "")
+        force = push_is_force(cmd)
+        content = get_push_diff(cwd, remote, branch, force=force)
+        files = get_push_files(cwd, remote, branch, force=force)
+        scope = (
+            f"{'FORCE ' if force else ''}commits to be pushed to {remote}"
+            + (f"/{branch}" if branch else "")
+            + (" (rewritten range: merge-base..HEAD)" if force else "")
+        )
 
     # Secrets-file presence check (#10) — independent of content scan.
     file_hits: list[tuple[str, str]] = []
@@ -473,7 +656,17 @@ def main() -> int:
         if label and not is_allowlisted(p, allowlist):
             file_hits.append((label, p))
 
-    findings = scan_text(content, allowlist) if content.strip() else []
+    findings = (
+        scan_text(content, allowlist, patterns=patterns, min_entropy=min_ent)
+        if content.strip()
+        else []
+    )
+
+    # Per-session bypass memory (#5): hashes previously remembered in
+    # .git/spac-allow are suppressed from findings.
+    remembered = load_remembered_hashes(cwd)
+    if remembered:
+        findings = [f for f in findings if _finding_hash(*f) not in remembered]
 
     if not findings and not file_hits:
         return 0
@@ -484,6 +677,20 @@ def main() -> int:
         if f not in seen:
             seen.add(f)
             uniq.append(f)
+
+    # Bypass path — allow but optionally remember and always print rotation hint.
+    if bypass:
+        if remember:
+            remember_hashes(cwd, [_finding_hash(*f) for f in uniq])
+        if not quiet:
+            print(
+                f"spac: ALLOW_SECRET_COMMIT=1 — allowing `git {kind}` with "
+                f"{len(uniq)} finding(s)"
+                + (" (remembered)" if remember else "")
+                + ".\n" + ROTATION_HINT,
+                file=sys.stderr,
+            )
+        return 0
 
     lines = [
         f"spac: BLOCKED `git {kind}` — potential secrets detected in {scope}.",
@@ -510,12 +717,20 @@ def main() -> int:
         "ACTION REQUIRED: Ask the user to confirm whether these are real secrets.",
         "  - If FALSE POSITIVE or intentional: re-run with ALLOW_SECRET_COMMIT=1",
         f"    e.g.  ALLOW_SECRET_COMMIT=1 git {kind} ...",
+        "    Add SPAC_REMEMBER=1 alongside to remember this finding in"
+        " .git/spac-allow so it won't block next time.",
         "  - Or add a stable substring to .spacignore (one per line).",
         "  - If REAL: remove the secret, rotate it, and amend/reset before retrying.",
+        "",
+        ROTATION_HINT,
+        "",
         "DO NOT bypass without explicit user yes/no confirmation.",
     ]
-    print("\n".join(lines), file=sys.stderr)
-    return 2
+    return emit_block(
+        f"spac: blocked `git {kind}` — {len(uniq)} content finding(s), "
+        f"{len(file_hits)} secret-file(s).",
+        "\n".join(lines),
+    )
 
 
 if __name__ == "__main__":
