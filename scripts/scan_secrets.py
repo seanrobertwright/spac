@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections import Counter
 
 
 # ---------- Secret patterns ----------
@@ -84,15 +85,8 @@ def shannon_entropy(s: str) -> float:
     English prose ~2.5-3.5, a hashed/encoded secret typically >=3.8."""
     if not s:
         return 0.0
-    counts: dict[str, int] = {}
-    for ch in s:
-        counts[ch] = counts.get(ch, 0) + 1
     n = len(s)
-    ent = 0.0
-    for c in counts.values():
-        p = c / n
-        ent -= p * math.log2(p)
-    return ent
+    return sum(-(c / n) * math.log2(c / n) for c in Counter(s).values())
 
 
 # Keyword-assignment values below this threshold are considered noise
@@ -241,7 +235,7 @@ def _finding_hash(name: str, snippet: str) -> str:
 
 def load_remembered_hashes(cwd: str | None) -> set[str]:
     path = _spac_allow_path(cwd)
-    if not path or not os.path.exists(path):
+    if not path:
         return set()
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -413,6 +407,25 @@ def get_push_files(cwd: str | None, remote: str, branch: str | None, force: bool
     return sorted({p for p in out.splitlines() if p.strip()})
 
 
+def _get_push_content_and_files(
+    cwd: str | None, remote: str, branch: str | None, force: bool
+) -> tuple[str, list[str]]:
+    """Compute push range once and return both diff content and file list."""
+    rng, unbounded = _push_range(cwd, remote, branch, force)
+    extra = ["--max-count=50"] if unbounded else []
+    content = run_git(["log", rng, "-p", "--no-color", *extra], cwd=cwd)
+    out = run_git(["log", rng, "--name-only", "--pretty=format:", "--no-color", *extra], cwd=cwd)
+    files = sorted({p for p in out.splitlines() if p.strip()})
+    return content, files
+
+
+def _split_cmd(cmd: str) -> list[str]:
+    try:
+        return shlex.split(cmd, posix=True)
+    except ValueError:
+        return cmd.split()
+
+
 # ---------- Command classification ----------
 
 GIT_COMMIT_RE = re.compile(r"(?:^|[\s;&|`(])git\s+(?:-[^\s]+\s+)*commit\b")
@@ -430,10 +443,7 @@ def classify(cmd: str) -> str | None:
 def commit_is_all(cmd: str) -> bool:
     """Detect `git commit -a` / `-am` / `--all` — these bypass the index,
     so we need to scan the worktree diff rather than the staged diff."""
-    try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        tokens = cmd.split()
+    tokens = _split_cmd(cmd)
     # Find the `commit` subcommand and look at flags after it.
     for i, t in enumerate(tokens):
         if t == "commit":
@@ -460,10 +470,7 @@ def parse_push_target(cmd: str) -> tuple[str, str | None]:
 
 def push_is_force(cmd: str) -> bool:
     """Detect -f, --force, --force-with-lease, --force-if-includes on push."""
-    try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        tokens = cmd.split()
+    tokens = _split_cmd(cmd)
     for i, t in enumerate(tokens):
         if t == "push":
             for u in tokens[i + 1 :]:
@@ -482,11 +489,7 @@ def push_is_force(cmd: str) -> bool:
 def extract_commit_message(cmd: str, cwd: str | None) -> str:
     """Pull text from -m/-m= and -F <file> so it gets scanned too."""
     parts: list[str] = []
-    try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        tokens = cmd.split()
-
+    tokens = _split_cmd(cmd)
     i = 0
     while i < len(tokens):
         t = tokens[i]
@@ -641,8 +644,7 @@ def main() -> int:
     else:
         remote, branch = parse_push_target(cmd)
         force = push_is_force(cmd)
-        content = get_push_diff(cwd, remote, branch, force=force)
-        files = get_push_files(cwd, remote, branch, force=force)
+        content, files = _get_push_content_and_files(cwd, remote, branch, force)
         scope = (
             f"{'FORCE ' if force else ''}commits to be pushed to {remote}"
             + (f"/{branch}" if branch else "")
@@ -671,12 +673,7 @@ def main() -> int:
     if not findings and not file_hits:
         return 0
 
-    seen = set()
-    uniq: list[tuple[str, str]] = []
-    for f in findings:
-        if f not in seen:
-            seen.add(f)
-            uniq.append(f)
+    uniq = list(dict.fromkeys(findings))
 
     # Bypass path — allow but optionally remember and always print rotation hint.
     if bypass:
